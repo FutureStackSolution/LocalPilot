@@ -1,12 +1,17 @@
 using LocalPilot.Services;
+using Microsoft.VisualStudio;
+using Microsoft.VisualStudio.Editor;
+using Microsoft.VisualStudio.OLE.Interop;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.Text.Editor;
+using Microsoft.VisualStudio.TextManager.Interop;
 using Microsoft.VisualStudio.Utilities;
 using System;
 using System.ComponentModel.Composition;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 
 namespace LocalPilot.Editor
@@ -26,14 +31,68 @@ namespace LocalPilot.Editor
     internal sealed class InlineDiffAdornmentListener : IWpfTextViewCreationListener
     {
         [Import] internal ITextDocumentFactoryService TextDocumentFactory { get; set; }
+        [Import] internal IVsEditorAdaptersFactoryService EditorAdaptersFactory { get; set; }
 
         public void TextViewCreated(IWpfTextView textView)
         {
             TextDocumentFactory.TryGetTextDocument(textView.TextBuffer, out var doc);
             if (doc != null)
             {
-                new InlineDiffAdornmentManager(textView, doc);
+                var manager = new InlineDiffAdornmentManager(textView, doc);
+                var vsTextView = EditorAdaptersFactory?.GetViewAdapter(textView);
+                if (vsTextView != null)
+                {
+                    var filter = new InlineDiffCommandFilter(textView, doc);
+                    vsTextView.AddCommandFilter(filter, out var next);
+                    filter.Next = next;
+                }
+                GC.KeepAlive(manager);
             }
+        }
+    }
+
+    /// <summary>
+    /// Handles Esc (Undo hunk at caret) via IOleCommandTarget when inline diff hunks are active.
+    /// </summary>
+    internal sealed class InlineDiffCommandFilter : IOleCommandTarget
+    {
+        private readonly IWpfTextView _view;
+        private readonly ITextDocument _document;
+        public IOleCommandTarget Next { get; set; }
+
+        public InlineDiffCommandFilter(IWpfTextView view, ITextDocument document)
+        {
+            _view = view;
+            _document = document;
+        }
+
+        public int QueryStatus(ref Guid pguidCmdGroup, uint cCmds, OLECMD[] prgCmds, IntPtr pCmdText)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            return Next != null ? Next.QueryStatus(ref pguidCmdGroup, cCmds, prgCmds, pCmdText) : (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_NOTSUPPORTED;
+        }
+
+        public int Exec(ref Guid pguidCmdGroup, uint nCmdID, uint nCmdexecopt, IntPtr pvaIn, IntPtr pvaOut)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+
+            if (pguidCmdGroup == VSConstants.VSStd2K &&
+                nCmdID == (uint)VSConstants.VSStd2KCmdID.CANCEL &&
+                !string.IsNullOrEmpty(_document?.FilePath))
+            {
+                int caretLine = _view.Caret.Position.BufferPosition.GetContainingLine().LineNumber;
+                var hunk = InlineDiffService.Instance.FindHunkAtOrNearestLine(_document.FilePath, caretLine);
+                if (hunk != null)
+                {
+                    _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+                    {
+                        await InlineDiffService.Instance.RejectHunkAsync(hunk.FilePath, hunk.Id);
+                    });
+                    return VSConstants.S_OK;
+                }
+            }
+
+            return Next != null ? Next.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut) : (int)Microsoft.VisualStudio.OLE.Interop.Constants.OLECMDERR_E_NOTSUPPORTED;
         }
     }
 
@@ -73,9 +132,24 @@ namespace LocalPilot.Editor
 
             _view.LayoutChanged += OnLayoutChanged;
             _view.Closed += OnClosed;
+            _view.VisualElement.PreviewKeyDown += OnPreviewKeyDown;
             InlineDiffService.Instance.OnDiffsChanged += OnDiffsChanged;
 
             RenderHunks();
+        }
+
+        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.System && e.SystemKey == Key.Return && !string.IsNullOrEmpty(_document?.FilePath))
+            {
+                int caretLine = _view.Caret.Position.BufferPosition.GetContainingLine().LineNumber;
+                var hunk = InlineDiffService.Instance.FindHunkAtOrNearestLine(_document.FilePath, caretLine);
+                if (hunk != null)
+                {
+                    InlineDiffService.Instance.AcceptHunk(hunk.FilePath, hunk.Id);
+                    e.Handled = true;
+                }
+            }
         }
 
         private void OnDiffsChanged(string filePath)
@@ -101,6 +175,7 @@ namespace LocalPilot.Editor
         {
             _view.LayoutChanged -= OnLayoutChanged;
             _view.Closed -= OnClosed;
+            _view.VisualElement.PreviewKeyDown -= OnPreviewKeyDown;
             InlineDiffService.Instance.OnDiffsChanged -= OnDiffsChanged;
         }
 
@@ -131,6 +206,39 @@ namespace LocalPilot.Editor
                 double top = startViewLine.Top;
                 double height = Math.Max(startViewLine.Height, (endViewLine.Bottom - startViewLine.Top));
                 double width = Math.Max(200, _view.ViewportWidth - 24);
+
+                // Show compact red-tinted deleted-lines preview above modified hunk
+                if (hunk.RemovedLines.Count > 0)
+                {
+                    int previewCount = Math.Min(hunk.RemovedLines.Count, 3);
+                    string previewText = string.Join("\n", hunk.RemovedLines.GetRange(0, previewCount)
+                        .ConvertAll(l => "- " + (l.Length > 90 ? l.Substring(0, 87) + "..." : l)));
+                    if (hunk.RemovedLines.Count > previewCount)
+                        previewText += $"\n… (+{hunk.RemovedLines.Count - previewCount} removed lines)";
+
+                    var removedPreview = new Border
+                    {
+                        MaxWidth = Math.Max(220, width * 0.65),
+                        Background = RemovedBgBrush,
+                        BorderBrush = RemovedFgBrush,
+                        BorderThickness = new Thickness(2, 0, 0, 0),
+                        CornerRadius = new CornerRadius(3),
+                        Padding = new Thickness(6, 3, 6, 3),
+                        IsHitTestVisible = false,
+                        Child = new TextBlock
+                        {
+                            Text = previewText,
+                            FontFamily = new FontFamily("Consolas"),
+                            FontSize = 11,
+                            Foreground = RemovedFgBrush,
+                            Opacity = 0.92
+                        }
+                    };
+                    removedPreview.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    Canvas.SetLeft(removedPreview, _view.ViewportLeft);
+                    Canvas.SetTop(removedPreview, Math.Max(0, top - removedPreview.DesiredSize.Height - 2));
+                    _layer.AddAdornment(AdornmentPositioningBehavior.TextRelative, span, hunk.Id + "_del", removedPreview, null);
+                }
 
                 // Highlight added/modified lines
                 if (hunk.AddedLineCount > 0)
@@ -178,6 +286,7 @@ namespace LocalPilot.Editor
             var acceptBtn = new Button
             {
                 Content = "✓ Keep",
+                ToolTip = "Keep hunk (Alt+Enter)",
                 FontSize = 10,
                 Padding = new Thickness(6, 2, 6, 2),
                 Margin = new Thickness(0, 0, 4, 0),
@@ -194,6 +303,7 @@ namespace LocalPilot.Editor
             var rejectBtn = new Button
             {
                 Content = "✕ Undo",
+                ToolTip = "Undo hunk (Esc)",
                 FontSize = 10,
                 Padding = new Thickness(6, 2, 6, 2),
                 Foreground = Brushes.White,

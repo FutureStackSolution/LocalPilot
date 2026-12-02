@@ -136,5 +136,14 @@ namespace LocalPilot
 
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { McpHostService.Instance.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
     }
 }

@@ -63,6 +63,31 @@ namespace LocalPilot.Services
             _tools[tool.Name] = tool;
         }
 
+        public void RegisterMcpTools(IEnumerable<IAgentTool> mcpTools)
+        {
+            foreach (var key in _tools.Keys.Where(k => k.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                _tools.Remove(key);
+            }
+            if (mcpTools == null) return;
+            foreach (var tool in mcpTools)
+            {
+                if (tool != null && !string.IsNullOrEmpty(tool.Name))
+                    _tools[tool.Name] = tool;
+            }
+        }
+
+        public static bool IsMcpToolReadOnly(string name)
+        {
+            if (string.IsNullOrEmpty(name) || !name.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string lower = name.ToLowerInvariant();
+            return lower.Contains("_get_") || lower.Contains("_find_") || lower.Contains("_search_") ||
+                   lower.Contains("_list_") || lower.Contains("_read_") || lower.Contains("_query_") ||
+                   lower.Contains("_trace_") || lower.Contains("_analyze_") || lower.Contains("_explain_") ||
+                   lower.Contains("_path");
+        }
+
         public IEnumerable<IAgentTool> GetAllTools() => _tools.Values;
 
         public bool HasTool(string name) => !string.IsNullOrEmpty(name) && _tools.ContainsKey(name);
@@ -142,6 +167,32 @@ namespace LocalPilot.Services
             try
             {
                 var obj = Newtonsoft.Json.Linq.JObject.Parse(schema);
+
+                // Standard JSON Schema (e.g. MCP inputSchema with "properties" object)
+                if (obj["properties"] is Newtonsoft.Json.Linq.JObject propsObj)
+                {
+                    foreach (var prop in propsObj.Properties())
+                    {
+                        var pObj = prop.Value as Newtonsoft.Json.Linq.JObject;
+                        string pType = pObj?["type"]?.ToString() ?? "string";
+                        string pDesc = pObj?["description"]?.ToString() ?? $"The {prop.Name} parameter";
+                        paramDef.Properties[prop.Name] = new OllamaPropertyDefinition
+                        {
+                            Type = pType,
+                            Description = pDesc
+                        };
+                    }
+                    if (obj["required"] is Newtonsoft.Json.Linq.JArray reqArr)
+                    {
+                        foreach (var r in reqArr)
+                        {
+                            string reqName = r?.ToString();
+                            if (!string.IsNullOrEmpty(reqName)) paramDef.Required.Add(reqName);
+                        }
+                    }
+                    return paramDef;
+                }
+
                 foreach (var prop in obj.Properties())
                 {
                     string val = prop.Value?.ToString() ?? "string";
@@ -606,54 +657,109 @@ namespace LocalPilot.Services
 
             try
             {
-                var matches = new List<string>();
-                var excludedFolders = new[] { ".git", ".vs", "bin", "obj", "node_modules", ".gemini", ".localpilot" };
-
-                // Optimization: Pre-enumerate files to avoid UI switches inside loop
-                var fileList = File.Exists(path) 
-                    ? new List<string> { path } 
-                    : Directory.EnumerateFiles(path, "*.*", SearchOption.AllDirectories)
-                               .Where(f => !excludedFolders.Any(e => f.Contains(Path.DirectorySeparatorChar + e + Path.DirectorySeparatorChar)))
-                               .ToList();
-
-                // Cap results to prevent unbounded memory usage
-                const int MaxMatches = 200;
-                const long MaxFileSizeBytes = 2 * 1024 * 1024; // 2MB cap per file
-
-                Parallel.ForEach(fileList, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = ct }, file =>
+                return await Task.Run(() =>
                 {
-                    if (ct.IsCancellationRequested || matches.Count >= MaxMatches) return;
-                    try
+                    var matches = new System.Collections.Concurrent.ConcurrentQueue<string>();
+                    int matchCount = 0;
+                    var excludedFolders = new[] { ".git", ".vs", "bin", "obj", "node_modules", ".gemini", ".localpilot" };
+                    var binaryExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                     {
-                        // Skip very large files to avoid OOM
-                        var fileInfo = new FileInfo(file);
-                        if (fileInfo.Length > MaxFileSizeBytes) return;
+                        ".dll", ".exe", ".pdb", ".png", ".jpg", ".jpeg", ".gif", ".ico",
+                        ".vsix", ".zip", ".7z", ".bin", ".woff", ".woff2", ".ttf", ".eot", ".pdf"
+                    };
 
-                        var lines = File.ReadAllLines(file);
+                    var fileList = File.Exists(path)
+                        ? new List<string> { path }
+                        : SafeEnumerateFiles(path, excludedFolders, binaryExts);
 
-                        for (int i = 0; i < lines.Length; i++)
+                    const int MaxMatches = 200;
+                    const long MaxFileSizeBytes = 2 * 1024 * 1024; // 2MB cap per file
+
+                    Parallel.ForEach(
+                        fileList,
+                        new ParallelOptions { MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount), CancellationToken = ct },
+                        (file, loopState) =>
                         {
-                            if (lines[i].Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                            if (ct.IsCancellationRequested || Volatile.Read(ref matchCount) >= MaxMatches)
                             {
-                                lock (matches)
+                                loopState.Stop();
+                                return;
+                            }
+
+                            try
+                            {
+                                var fileInfo = new FileInfo(file);
+                                if (fileInfo.Length > MaxFileSizeBytes) return;
+
+                                int lineNumber = 0;
+                                foreach (var line in File.ReadLines(file))
                                 {
-                                    if (matches.Count >= MaxMatches) return;
-                                    matches.Add($"{file}:{i + 1}: {lines[i].Trim()}");
+                                    lineNumber++;
+                                    if (ct.IsCancellationRequested || Volatile.Read(ref matchCount) >= MaxMatches)
+                                    {
+                                        loopState.Stop();
+                                        return;
+                                    }
+
+                                    if (line.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0)
+                                    {
+                                        int newCount = Interlocked.Increment(ref matchCount);
+                                        if (newCount > MaxMatches)
+                                        {
+                                            loopState.Stop();
+                                            return;
+                                        }
+                                        matches.Enqueue($"{file}:{lineNumber}: {line.Trim()}");
+                                    }
                                 }
                             }
-                        }
+                            catch { }
+                        });
+
+                    if (!matches.IsEmpty)
+                    {
+                        return new ToolResponse { Output = string.Join("\n", matches.Take(MaxMatches)) };
                     }
-                    catch { }
-                });
 
-                if (matches.Any())
-                {
-                    return new ToolResponse { Output = string.Join("\n", matches) };
-                }
-
-                return new ToolResponse { Output = "No matches found. Try using find_definitions if searching for a specific class or method." };
+                    return new ToolResponse { Output = "No matches found. Try using find_definitions if searching for a specific class or method." };
+                }, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return new ToolResponse { IsError = true, Output = "Search cancelled." };
             }
             catch (Exception ex) { return new ToolResponse { IsError = true, Output = $"Search failed: {ex.Message}" }; }
+        }
+
+        private static List<string> SafeEnumerateFiles(string rootPath, string[] excludedFolders, HashSet<string> binaryExts)
+        {
+            var results = new List<string>();
+            if (string.IsNullOrEmpty(rootPath) || !Directory.Exists(rootPath)) return results;
+
+            var excludedSet = new HashSet<string>(excludedFolders, StringComparer.OrdinalIgnoreCase);
+            var stack = new Stack<string>();
+            stack.Push(rootPath);
+
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
+                {
+                    foreach (var file in Directory.EnumerateFiles(dir))
+                    {
+                        if (!binaryExts.Contains(Path.GetExtension(file)))
+                            results.Add(file);
+                    }
+                    foreach (var sub in Directory.EnumerateDirectories(dir))
+                    {
+                        string name = Path.GetFileName(sub);
+                        if (!string.IsNullOrEmpty(name) && !excludedSet.Contains(name))
+                            stack.Push(sub);
+                    }
+                }
+                catch { }
+            }
+            return results;
         }
     }
 
@@ -1057,7 +1163,7 @@ namespace LocalPilot.Services
             if (string.IsNullOrEmpty(root)) return new ToolResponse { IsError = true, Output = "Workspace root not found." };
 
             string cmd = "dotnet";
-            string argStr = "test --label --verbosity quiet";
+            string argStr = "test --verbosity quiet";
 
             // 🧠 AUTO-DETECT TOOLCHAIN
             if (File.Exists(Path.Combine(root, "package.json")))
@@ -1074,6 +1180,20 @@ namespace LocalPilot.Services
             {
                 cmd = "pytest";
                 argStr = "";
+            }
+            else
+            {
+                var testDlls = Directory.EnumerateFiles(root, "*Tests.dll", SearchOption.AllDirectories)
+                    .Where(p => p.IndexOf($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) >= 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                string vsTest = FindVsTestConsole();
+                if (testDlls.Count > 0 && !string.IsNullOrEmpty(vsTest))
+                {
+                    cmd = vsTest;
+                    argStr = string.Join(" ", testDlls.Select(d => $"\"{d}\""));
+                }
             }
 
             try
@@ -1117,6 +1237,26 @@ namespace LocalPilot.Services
             {
                 return new ToolResponse { IsError = true, Output = $"Failed to execute {cmd}: {ex.Message}. Ensure the tool is installed in your PATH." };
             }
+        }
+
+        private static string FindVsTestConsole()
+        {
+            string[] vsRoots =
+            {
+                @"C:\Program Files\Microsoft Visual Studio\18",
+                @"C:\Program Files\Microsoft Visual Studio\2022",
+                @"C:\Program Files (x86)\Microsoft Visual Studio\2019"
+            };
+            string[] editions = { "Enterprise", "Professional", "Community", "BuildTools" };
+            foreach (var vsRoot in vsRoots)
+            {
+                foreach (var ed in editions)
+                {
+                    string candidate = Path.Combine(vsRoot, ed, @"Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+            return null;
         }
     }
     public class TraceDependencyTool : IAgentTool

@@ -4,6 +4,7 @@ using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Threading;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -14,15 +15,72 @@ namespace LocalPilot.Options
 {
     public partial class LocalPilotOptionsControl : UserControl
     {
+        private sealed class ProviderRowControls
+        {
+            public Border Root { get; set; }
+            public CheckBox EnabledCheck { get; set; }
+            public TextBox NameBox { get; set; }
+            public ComboBox TypeCombo { get; set; }
+            public TextBox UrlBox { get; set; }
+            public TextBox KeyBox { get; set; }
+            public string Id { get; set; }
+        }
+
+        private readonly List<ProviderRowControls> _providerRows = new List<ProviderRowControls>();
         private CancellationTokenSource _cts = new CancellationTokenSource();
         private bool _isSaving = false;
 
+        private List<ProviderEndpointProfile> CollectProviderProfilesFromUi()
+        {
+            var list = new List<ProviderEndpointProfile>();
+            int idx = 1;
+            foreach (var row in _providerRows.Take(LocalPilotSettings.MaxProviderProfiles))
+            {
+                string url = row.UrlBox?.Text?.Trim() ?? "";
+                string name = row.NameBox?.Text?.Trim() ?? "";
+                var type = row.TypeCombo?.SelectedIndex == 1 ? LlmProviderType.OpenAiCompatible : LlmProviderType.Ollama;
+                if (string.IsNullOrWhiteSpace(name)) name = type == LlmProviderType.Ollama ? $"Ollama-{idx}" : $"OpenAI-{idx}";
+                string id = string.IsNullOrWhiteSpace(row.Id) ? SlugifyId(name, idx) : row.Id;
+
+                list.Add(new ProviderEndpointProfile
+                {
+                    Id = id,
+                    Name = name,
+                    ProviderType = type,
+                    BaseUrl = url,
+                    ApiKey = row.KeyBox?.Text?.Trim() ?? "",
+                    Enabled = row.EnabledCheck?.IsChecked == true
+                });
+                idx++;
+            }
+
+            if (list.Count == 0 && TxtBaseUrl != null)
+            {
+                var provider = (LlmProviderType)(CmbProviderType?.SelectedIndex == 1 ? 1 : 0);
+                list.Add(new ProviderEndpointProfile
+                {
+                    Id = provider == LlmProviderType.Ollama ? "ollama" : "openai",
+                    Name = provider == LlmProviderType.Ollama ? "Ollama" : "OpenAI",
+                    ProviderType = provider,
+                    BaseUrl = TxtBaseUrl.Text?.Trim() ?? "",
+                    ApiKey = TxtApiKey?.Password?.Trim() ?? "",
+                    Enabled = true
+                });
+            }
+            return list;
+        }
+
+        private static string SlugifyId(string name, int fallbackIndex)
+        {
+            var chars = (name ?? "").ToLowerInvariant().Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_').ToArray();
+            string slug = new string(chars);
+            return string.IsNullOrWhiteSpace(slug) ? $"provider-{fallbackIndex}" : slug;
+        }
+
         private ILlmService GetActiveService()
         {
-            var provider = (LlmProviderType)(CmbProviderType?.SelectedIndex == 1 ? 1 : 0);
-            string url = TxtBaseUrl?.Text?.Trim() ?? "";
-            string apiKey = TxtApiKey?.Password?.Trim() ?? "";
-            return LlmProviderFactory.CreateService(provider, url, apiKey);
+            var profiles = CollectProviderProfilesFromUi();
+            return new CompositeLlmService(profiles);
         }
 
         public LocalPilotOptionsControl()
@@ -98,6 +156,9 @@ namespace LocalPilot.Options
                 if (PnlApiKey != null) PnlApiKey.Visibility = Visibility.Collapsed;
             }
             if (TxtApiKey != null) TxtApiKey.Password = s.OpenAiApiKey ?? "";
+
+            // Populate up to 5 multi-provider rows
+            LoadProviderRows(s);
             
             // Intelligence Mode
             CmbPerformanceMode.SelectedIndex = (int)s.Mode;
@@ -203,6 +264,21 @@ namespace LocalPilot.Options
                     {
                         s.OpenAiApiKey = TxtApiKey.Password?.Trim() ?? "";
                     }
+
+                    var collectedProviders = CollectProviderProfilesFromUi();
+                    s.Providers = collectedProviders.Take(LocalPilotSettings.MaxProviderProfiles).ToList();
+                    var firstEnabled = s.Providers.FirstOrDefault(p => p.Enabled && !string.IsNullOrWhiteSpace(p.BaseUrl));
+                    if (firstEnabled != null)
+                    {
+                        s.ProviderType = firstEnabled.ProviderType;
+                        if (firstEnabled.ProviderType == LlmProviderType.Ollama)
+                            s.OllamaBaseUrl = firstEnabled.BaseUrl;
+                        else
+                        {
+                            s.OpenAiBaseUrl = firstEnabled.BaseUrl;
+                            s.OpenAiApiKey = firstEnabled.ApiKey;
+                        }
+                    }
                     
                     s.EnableInlineCompletion = ChkEnableInline?.IsChecked == true;
                     s.ShowCompletionGhost    = ChkShowGhost?.IsChecked    == true;
@@ -282,6 +358,106 @@ namespace LocalPilot.Options
             });
         }
 
+        private void LoadProviderRows(LocalPilotSettings s)
+        {
+            if (PnlMultiProviders == null) return;
+            PnlMultiProviders.Children.Clear();
+            _providerRows.Clear();
+
+            var source = (s.Providers != null && s.Providers.Count > 0)
+                ? s.Providers.Take(LocalPilotSettings.MaxProviderProfiles).ToList()
+                : s.GetEffectiveProviders();
+
+            foreach (var p in source)
+            {
+                AddProviderRowUi(p);
+            }
+            UpdateAddProviderButtonState();
+        }
+
+        private void BtnAddProvider_Click(object sender, RoutedEventArgs e)
+        {
+            if (_providerRows.Count >= LocalPilotSettings.MaxProviderProfiles) return;
+            int nextIndex = _providerRows.Count + 1;
+            var preset = nextIndex == 2
+                ? new ProviderEndpointProfile { Id = "lmstudio", Name = "LM Studio", ProviderType = LlmProviderType.OpenAiCompatible, BaseUrl = "http://localhost:1234/v1", Enabled = true }
+                : nextIndex == 3
+                    ? new ProviderEndpointProfile { Id = "openllm", Name = "OpenLLM", ProviderType = LlmProviderType.OpenAiCompatible, BaseUrl = "https://www.openllm.sh/v1", Enabled = true }
+                    : new ProviderEndpointProfile { Id = $"provider-{nextIndex}", Name = $"Provider {nextIndex}", ProviderType = LlmProviderType.OpenAiCompatible, BaseUrl = "http://localhost:8000/v1", Enabled = true };
+
+            AddProviderRowUi(preset);
+            UpdateAddProviderButtonState();
+        }
+
+        private void AddProviderRowUi(ProviderEndpointProfile profile)
+        {
+            if (PnlMultiProviders == null || _providerRows.Count >= LocalPilotSettings.MaxProviderProfiles) return;
+
+            var grid = new System.Windows.Controls.Grid { Margin = new Thickness(0, 3, 0, 3) };
+            grid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(92) });
+            grid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(86) });
+            grid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(110) });
+            grid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = GridLength.Auto });
+
+            var chk = new CheckBox { IsChecked = profile.Enabled, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), ToolTip = "Enable this provider" };
+            var txtName = new TextBox { Text = profile.Name ?? "", Height = 24, FontSize = 11, Margin = new Thickness(0, 0, 4, 0), ToolTip = "Provider Name (e.g. Ollama, LM Studio, OpenLLM)" };
+            var cmbType = new ComboBox { Height = 24, FontSize = 11, Margin = new Thickness(0, 0, 4, 0) };
+            cmbType.Items.Add(new ComboBoxItem { Content = "Ollama" });
+            cmbType.Items.Add(new ComboBoxItem { Content = "OpenAI" });
+            cmbType.SelectedIndex = profile.ProviderType == LlmProviderType.OpenAiCompatible ? 1 : 0;
+
+            var txtUrl = new TextBox { Text = profile.BaseUrl ?? "", Height = 24, FontSize = 11, Margin = new Thickness(0, 0, 4, 0), ToolTip = "Base URL (e.g. http://localhost:11434 or https://www.openllm.sh/v1)" };
+            var txtKey = new TextBox { Text = profile.ApiKey ?? "", Height = 24, FontSize = 11, Margin = new Thickness(0, 0, 4, 0), ToolTip = "API Key (optional for local)" };
+            var btnRemove = new Button { Content = "✕", Width = 24, Height = 24, FontSize = 11, Padding = new Thickness(0), ToolTip = "Remove provider" };
+
+            System.Windows.Controls.Grid.SetColumn(chk, 0);
+            System.Windows.Controls.Grid.SetColumn(txtName, 1);
+            System.Windows.Controls.Grid.SetColumn(cmbType, 2);
+            System.Windows.Controls.Grid.SetColumn(txtUrl, 3);
+            System.Windows.Controls.Grid.SetColumn(txtKey, 4);
+            System.Windows.Controls.Grid.SetColumn(btnRemove, 5);
+
+            grid.Children.Add(chk);
+            grid.Children.Add(txtName);
+            grid.Children.Add(cmbType);
+            grid.Children.Add(txtUrl);
+            grid.Children.Add(txtKey);
+            grid.Children.Add(btnRemove);
+
+            var border = new Border { Child = grid };
+            var row = new ProviderRowControls
+            {
+                Root = border,
+                EnabledCheck = chk,
+                NameBox = txtName,
+                TypeCombo = cmbType,
+                UrlBox = txtUrl,
+                KeyBox = txtKey,
+                Id = profile.Id
+            };
+
+            btnRemove.Click += (s, ev) =>
+            {
+                _providerRows.Remove(row);
+                PnlMultiProviders.Children.Remove(row.Root);
+                UpdateAddProviderButtonState();
+            };
+
+            _providerRows.Add(row);
+            PnlMultiProviders.Children.Add(border);
+        }
+
+        private void UpdateAddProviderButtonState()
+        {
+            if (BtnAddProvider != null)
+            {
+                BtnAddProvider.IsEnabled = _providerRows.Count < LocalPilotSettings.MaxProviderProfiles;
+                BtnAddProvider.Content = $"+ Add Provider ({_providerRows.Count}/{LocalPilotSettings.MaxProviderProfiles})";
+            }
+        }
+
         private void BtnTestConnection_Click(object sender, RoutedEventArgs e)
         {
             if (_cts == null) _cts = new CancellationTokenSource();
@@ -307,32 +483,41 @@ namespace LocalPilot.Options
                     TxtConnectionResult.Foreground = (Brush)this.Resources["LpMutedFgBrush"];
                     TxtConnectionResult.Visibility = Visibility.Visible;
 
-                    var service = GetActiveService();
-                    bool ok = await service.IsAvailableAsync();
+                    var composite = new CompositeLlmService(CollectProviderProfilesFromUi());
+                    var checks = composite.Routes.Select(async r =>
+                    {
+                        bool reachable = false;
+                        try { reachable = await r.Service.IsAvailableAsync(); } catch { }
+                        return (r.Profile.Name, reachable);
+                    }).ToArray();
+                    var results = await Task.WhenAll(checks);
+                    bool ok = results.Any(r => r.reachable);
 
                     await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                     
-                    string providerName = CmbProviderType?.SelectedIndex == 1 ? "OpenAI-compatible endpoint" : "Ollama";
+                    string summary = results.Length > 0
+                        ? string.Join(" · ", results.Select(r => $"{(r.reachable ? "✓" : "✕")} {r.Name}"))
+                        : (CmbProviderType?.SelectedIndex == 1 ? "OpenAI-compatible endpoint" : "Ollama");
                     if (ok)
                     {
-                        TxtConnectionResult.Text = $"✓  {providerName} is running and reachable!";
+                        TxtConnectionResult.Text = summary;
                         TxtConnectionResult.Foreground = new SolidColorBrush(Color.FromRgb(0x4E, 0xC9, 0xB0));
                         SetConnectionStatus(true);
                         
                         // Try to reload models immediately if connected
                         if (_cts == null) _cts = new CancellationTokenSource();
-                        await LoadModelsAsync(service, _cts.Token);
+                        await LoadModelsAsync(composite, _cts.Token);
 
-                        MessageBox.Show($"Successfully connected to {providerName}!", "LocalPilot",
+                        MessageBox.Show($"Connected providers:\n{summary}", "LocalPilot",
                                         MessageBoxButton.OK, MessageBoxImage.Information);
                     }
                     else
                     {
-                        TxtConnectionResult.Text = $"✗  Cannot reach {providerName}. Ensure it's running and credentials are valid.";
+                        TxtConnectionResult.Text = $"✗  Cannot reach providers ({summary}).";
                         TxtConnectionResult.Foreground = new SolidColorBrush(Color.FromRgb(0xF4, 0x47, 0x47));
                         SetConnectionStatus(false);
                         
-                        MessageBox.Show($"Failed to connect to {providerName}. Please verify the URL and credentials.", "Connection Failed",
+                        MessageBox.Show($"Failed to connect:\n{summary}", "Connection Failed",
                                         MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 }

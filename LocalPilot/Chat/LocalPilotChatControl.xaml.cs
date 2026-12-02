@@ -146,8 +146,17 @@ namespace LocalPilot.Chat
         private CancellationTokenSource _shadowSearchCts;
         private string _lastShadowResults;
 
+        private string _autocompleteTriggerPrefix = "";
+        private int _autocompleteTriggerStart = -1;
+
+        private static readonly System.Text.RegularExpressions.Regex ChipMentionRegex
+            = new System.Text.RegularExpressions.Regex(@"@([A-Za-z0-9_.\-\\/]+)", System.Text.RegularExpressions.RegexOptions.Compiled);
+
         private void TxtInput_TextChanged(object sender, TextChangedEventArgs e)
         {
+            UpdateAutocompletePopup();
+            RefreshContextChips();
+
             if (_shadowSearchCts != null)
             {
                 try { _shadowSearchCts.Cancel(); _shadowSearchCts.Dispose(); } catch { }
@@ -250,7 +259,10 @@ namespace LocalPilot.Chat
                 catch (OperationCanceledException) { }
             });
 
+            AgentOrchestrator.OnLiveTelemetryUpdated -= OnOrchestratorLiveTelemetry;
+            AgentOrchestrator.OnLiveTelemetryUpdated += OnOrchestratorLiveTelemetry;
             _ = LoadChatModelsAsync();
+            UpdateCapabilityPills();
         }
 
         private async Task ScanCurrentFileForPerformanceAsync(CancellationToken ct = default)
@@ -304,6 +316,7 @@ namespace LocalPilot.Chat
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
             VSColorTheme.ThemeChanged -= OnThemeChanged;
+            AgentOrchestrator.OnLiveTelemetryUpdated -= OnOrchestratorLiveTelemetry;
             _streamingTimer?.Stop();
 
             try { _permissionTcs?.TrySetResult(false); } catch { }
@@ -609,8 +622,204 @@ namespace LocalPilot.Chat
             }
         }
 
+        private void UpdateAutocompletePopup()
+        {
+            try
+            {
+                string text = TxtInput.Text ?? "";
+                int caret = Math.Max(0, Math.Min(TxtInput.CaretIndex, text.Length));
+                string beforeCaret = text.Substring(0, caret);
+
+                // 1. Slash command at start of input (before any space)
+                if (beforeCaret.StartsWith("/") && !beforeCaret.Contains(" ") && !beforeCaret.Contains("\n"))
+                {
+                    var slashItems = ChatMentionService.GetSlashSuggestions(beforeCaret);
+                    if (slashItems.Count > 0)
+                    {
+                        _autocompleteTriggerStart = 0;
+                        _autocompleteTriggerPrefix = beforeCaret;
+                        LstAutocomplete.ItemsSource = slashItems;
+                        LstAutocomplete.SelectedIndex = 0;
+                        AutocompletePopup.IsOpen = true;
+                        return;
+                    }
+                }
+
+                // 2. '@' mention token immediately before caret
+                int atIdx = beforeCaret.LastIndexOf('@');
+                if (atIdx >= 0 && (atIdx == 0 || char.IsWhiteSpace(beforeCaret[atIdx - 1])))
+                {
+                    string token = beforeCaret.Substring(atIdx + 1);
+                    if (!token.Contains(" ") && !token.Contains("\n"))
+                    {
+                        string solRoot = _toolRegistry?.WorkspaceRoot;
+                        var mentionItems = ChatMentionService.GetMentionSuggestions(token, solRoot);
+                        if (mentionItems.Count > 0)
+                        {
+                            _autocompleteTriggerStart = atIdx;
+                            _autocompleteTriggerPrefix = "@" + token;
+                            LstAutocomplete.ItemsSource = mentionItems;
+                            LstAutocomplete.SelectedIndex = 0;
+                            AutocompletePopup.IsOpen = true;
+                            return;
+                        }
+                    }
+                }
+
+                AutocompletePopup.IsOpen = false;
+            }
+            catch
+            {
+                AutocompletePopup.IsOpen = false;
+            }
+        }
+
+        private void RefreshContextChips()
+        {
+            if (ContextChipsPanel == null) return;
+            ContextChipsPanel.Children.Clear();
+
+            string text = TxtInput.Text ?? "";
+            var matches = ChipMentionRegex.Matches(text);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (System.Text.RegularExpressions.Match m in matches)
+            {
+                string mention = m.Value;
+                if (!seen.Add(mention)) continue;
+
+                var chip = new Border
+                {
+                    Background = (Brush)this.Resources["LpBannerBgBrush"],
+                    BorderBrush = (Brush)this.Resources["LpMenuBorderBrush"],
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(7, 2, 5, 2),
+                    Margin = new Thickness(0, 0, 6, 4)
+                };
+
+                var sp = new StackPanel { Orientation = Orientation.Horizontal };
+                sp.Children.Add(new TextBlock
+                {
+                    Text = mention,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = (Brush)this.Resources["LpAccentBrush"],
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+
+                var removeBtn = new Button
+                {
+                    Content = "×",
+                    FontSize = 11,
+                    Padding = new Thickness(4, 0, 2, 0),
+                    Margin = new Thickness(2, 0, 0, 0),
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Foreground = (Brush)this.Resources["LpMutedFgBrush"],
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                string captured = mention;
+                removeBtn.Click += (s, ev) =>
+                {
+                    string cur = TxtInput.Text ?? "";
+                    TxtInput.Text = System.Text.RegularExpressions.Regex.Replace(
+                        cur, System.Text.RegularExpressions.Regex.Escape(captured) + @"\s*", "").TrimStart();
+                    TxtInput.CaretIndex = TxtInput.Text.Length;
+                    TxtInput.Focus();
+                };
+                sp.Children.Add(removeBtn);
+
+                chip.Child = sp;
+                ContextChipsPanel.Children.Add(chip);
+            }
+
+            ContextChipsPanel.Visibility = ContextChipsPanel.Children.Count > 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        private void UpdateCapabilityPills()
+        {
+            if (CapabilityPill == null || TxtCapabilityPill == null) return;
+            string root = _toolRegistry?.WorkspaceRoot;
+            bool hasMcp = McpHostService.HasConfiguredMcp(root);
+            bool hasGraph = ExternalGraphService.Instance.HasGraph ||
+                            (!string.IsNullOrEmpty(root) && System.IO.File.Exists(System.IO.Path.Combine(root, "graphify-out", "graph.json")));
+
+            if (hasMcp && hasGraph)
+            {
+                TxtCapabilityPill.Text = "MCP · Graph";
+                CapabilityPill.Visibility = Visibility.Visible;
+            }
+            else if (hasMcp)
+            {
+                TxtCapabilityPill.Text = "MCP";
+                CapabilityPill.Visibility = Visibility.Visible;
+            }
+            else if (hasGraph)
+            {
+                TxtCapabilityPill.Text = "Graph";
+                CapabilityPill.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                CapabilityPill.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void ApplySelectedAutocomplete()
+        {
+            if (!(LstAutocomplete.SelectedItem is ChatAutocompleteItem item)) return;
+            string text = TxtInput.Text ?? "";
+            int start = Math.Max(0, Math.Min(_autocompleteTriggerStart, text.Length));
+            int len = Math.Min(_autocompleteTriggerPrefix.Length, text.Length - start);
+
+            string updated = text.Remove(start, len).Insert(start, item.InsertText);
+            TxtInput.Text = updated;
+            TxtInput.CaretIndex = start + item.InsertText.Length;
+            AutocompletePopup.IsOpen = false;
+            TxtInput.Focus();
+        }
+
+        private void LstAutocomplete_PreviewMouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            ApplySelectedAutocomplete();
+        }
+
         private void TxtInput_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            if (AutocompletePopup != null && AutocompletePopup.IsOpen)
+            {
+                if (e.Key == Key.Down)
+                {
+                    if (LstAutocomplete.Items.Count > 0)
+                        LstAutocomplete.SelectedIndex = (LstAutocomplete.SelectedIndex + 1) % LstAutocomplete.Items.Count;
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Up)
+                {
+                    if (LstAutocomplete.Items.Count > 0)
+                        LstAutocomplete.SelectedIndex = (LstAutocomplete.SelectedIndex - 1 + LstAutocomplete.Items.Count) % LstAutocomplete.Items.Count;
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Escape)
+                {
+                    AutocompletePopup.IsOpen = false;
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Tab || (e.Key == Key.Return && Keyboard.Modifiers == ModifierKeys.None))
+                {
+                    ApplySelectedAutocomplete();
+                    e.Handled = true;
+                    return;
+                }
+            }
+
             if (e.Key == Key.Return)
             {
                 if (Keyboard.Modifiers == ModifierKeys.Shift)
@@ -885,6 +1094,43 @@ namespace LocalPilot.Chat
             foreach (var kvp in _lastStagedChanges)
             {
                 InlineDiffService.Instance.SetFileDiff(kvp.Key, kvp.Value.original, kvp.Value.improved);
+            }
+
+            var firstChange = _lastStagedChanges.FirstOrDefault();
+            if (!string.IsNullOrEmpty(firstChange.Key))
+            {
+                string workspaceRoot = _toolRegistry?.WorkspaceRoot;
+                _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+                {
+                    var prediction = await NextEditPredictor.Instance.PredictNextJumpAsync(
+                        firstChange.Key, firstChange.Value.original, firstChange.Value.improved,
+                        CancellationToken.None, workspaceRoot);
+                    if (prediction != null && !string.IsNullOrEmpty(prediction.TargetFilePath))
+                    {
+                        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                        string fileName = System.IO.Path.GetFileName(prediction.TargetFilePath);
+                        AppendAIBanner(
+                            $"{fileName}:{prediction.TargetLine} — {prediction.Reason}",
+                            $"Jump to {fileName}",
+                            () =>
+                            {
+                                _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+                                {
+                                    var docView = await VS.Documents.OpenAsync(prediction.TargetFilePath);
+                                    if (docView?.TextView != null && prediction.TargetLine > 0)
+                                    {
+                                        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                                        var snap = docView.TextView.TextSnapshot;
+                                        int zeroLine = Math.Min(Math.Max(0, prediction.TargetLine - 1), Math.Max(0, snap.LineCount - 1));
+                                        var line = snap.GetLineFromLineNumber(zeroLine);
+                                        docView.TextView.Caret.MoveTo(line.Start);
+                                        docView.TextView.ViewScroller.EnsureSpanVisible(new Microsoft.VisualStudio.Text.SnapshotSpan(line.Start, line.End));
+                                    }
+                                });
+                            },
+                            "PREDICT NEXT JUMP");
+                    }
+                });
             }
 
             _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
@@ -1271,6 +1517,14 @@ namespace LocalPilot.Chat
         {
             if (sender is Button btn && btn.Tag is string action)
             {
+                if (action == "team_prompt")
+                {
+                    if (WelcomePanel != null) WelcomePanel.Visibility = Visibility.Collapsed;
+                    TxtInput.Text = "/team ";
+                    TxtInput.CaretIndex = TxtInput.Text.Length;
+                    TxtInput.Focus();
+                    return;
+                }
                 _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
                 {
                     try
@@ -2849,31 +3103,62 @@ namespace LocalPilot.Chat
             DebouncedScrollToEnd();
         }
 
+        private void BtnArchitectureGraph_Click(object sender, RoutedEventArgs e)
+        {
+            string root = _toolRegistry?.WorkspaceRoot;
+            var win = new ArchitectureGraphWindow(root);
+            win.Show();
+        }
+
         private async Task LoadChatModelsAsync()
         {
             try
             {
-                var models = await _ollama.GetAvailableModelsAsync();
+                var llm = LlmProviderFactory.GetService();
+                var models = await llm.GetAvailableModelsAsync();
+                var hw = await HardwareProfileService.Instance.GetSnapshotAsync();
+                var taggedModels = new List<(string Model, string RawModel, string Display, string Tooltip)>();
+                if (models != null)
+                {
+                    foreach (var m in models)
+                    {
+                        LlmProviderFactory.TrySplitQualifiedModel(m, out _, out string rawModel);
+                        var (tier, reason) = await HardwareProfileService.Instance.ResolveTierAsync(
+                            m, AgentOrchestrator.GetLastTokPerSec(m));
+                        string badge = FormatModelBadge(m, tier);
+                        string display = string.IsNullOrEmpty(badge) ? rawModel : $"{rawModel}  {badge}";
+                        taggedModels.Add((m, rawModel, display, reason));
+                    }
+                }
                 
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 
                 CmbChatModelSelector.Items.Clear();
-                if (models == null || models.Count == 0)
+                if (taggedModels.Count == 0)
                 {
                     CmbChatModelSelector.Items.Add(new ComboBoxItem { Content = "(No models found)", IsEnabled = false });
                     CmbChatModelSelector.SelectedIndex = 0;
+                    UpdateLiveHud(hw, LocalPilotSettings.Instance.ChatModel, 0, null);
                     return;
                 }
 
                 string currentChatModel = LocalPilotSettings.Instance.ChatModel;
+                LlmProviderFactory.TrySplitQualifiedModel(currentChatModel, out _, out string currentRawModel);
                 ComboBoxItem selectedItem = null;
 
-                foreach (var m in models)
+                foreach (var entry in taggedModels)
                 {
-                    var item = new ComboBoxItem { Content = m };
+                    var item = new ComboBoxItem
+                    {
+                        Content = entry.Display,
+                        Tag = entry.Model,
+                        ToolTip = entry.Tooltip
+                    };
                     CmbChatModelSelector.Items.Add(item);
                     
-                    if (m.Equals(currentChatModel, StringComparison.OrdinalIgnoreCase))
+                    if (entry.Model.Equals(currentChatModel, StringComparison.OrdinalIgnoreCase) ||
+                        (selectedItem == null && !string.IsNullOrEmpty(currentRawModel) &&
+                         entry.RawModel.Equals(currentRawModel, StringComparison.OrdinalIgnoreCase)))
                     {
                         selectedItem = item;
                     }
@@ -2887,6 +3172,8 @@ namespace LocalPilot.Chat
                 {
                     CmbChatModelSelector.SelectedIndex = 0;
                 }
+
+                UpdateLiveHud(hw, currentChatModel, 0, AgentOrchestrator.GetLastTokPerSec(currentChatModel));
             }
             catch (Exception ex)
             {
@@ -2894,11 +3181,68 @@ namespace LocalPilot.Chat
             }
         }
 
+        private static string FormatModelBadge(string model, HardwareExecutionTier tier)
+        {
+            if (string.IsNullOrEmpty(model)) return string.Empty;
+            var profile = LlmProviderFactory.ResolveProfileForModel(model);
+            string providerLabel = profile?.Name;
+            string prefix = !string.IsNullOrWhiteSpace(providerLabel) ? $"{providerLabel} · " : "";
+
+            string baseUrl = profile?.BaseUrl ?? "";
+            bool isRemoteCloud = (profile != null && profile.ProviderType == LlmProviderType.OpenAiCompatible &&
+                baseUrl.IndexOf("localhost", StringComparison.OrdinalIgnoreCase) < 0 &&
+                baseUrl.IndexOf("127.0.0.1", StringComparison.OrdinalIgnoreCase) < 0) ||
+                model.IndexOf(":cloud", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (isRemoteCloud) return $"[{prefix}Cloud]";
+            switch (tier)
+            {
+                case HardwareExecutionTier.CloudOrHighVram:
+                    return $"[{prefix}In VRAM]";
+                case HardwareExecutionTier.ConstrainedLocal:
+                    return $"[{prefix}Offloaded]";
+                default:
+                    return $"[{prefix}Local]";
+            }
+        }
+
+        private void UpdateLiveHud(HardwareSnapshot hw, string model, int lastTokens, double? tokPerSec)
+        {
+            if (TxtLiveHud == null) return;
+            var parts = new List<string>();
+            if (hw != null && hw.VramTotalMb > 0)
+            {
+                double usedGb = Math.Max(0, hw.VramTotalMb - hw.VramFreeMb) / 1024.0;
+                double totalGb = hw.VramTotalMb / 1024.0;
+                parts.Add($"VRAM {usedGb:F1}/{totalGb:F0}GB");
+            }
+            else if (hw != null && hw.SystemRamTotalMb > 0)
+            {
+                parts.Add($"RAM {hw.SystemRamAvailableMb / 1024.0:F0}GB free");
+            }
+
+            if (tokPerSec.HasValue && tokPerSec.Value > 0.1)
+                parts.Add($"{tokPerSec.Value:F1} tok/s");
+            if (lastTokens > 0)
+                parts.Add($"{lastTokens} tok");
+
+            TxtLiveHud.Text = parts.Count > 0 ? "· " + string.Join(" · ", parts) : string.Empty;
+        }
+
+        private void OnOrchestratorLiveTelemetry(string model, int estimatedTokens, double? tokPerSec)
+        {
+            _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+            {
+                var hw = await HardwareProfileService.Instance.GetSnapshotAsync().ConfigureAwait(false);
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                UpdateLiveHud(hw, model, estimatedTokens, tokPerSec);
+            });
+        }
+
         private void CmbChatModelSelector_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
         {
             if (CmbChatModelSelector.SelectedItem is ComboBoxItem item)
             {
-                string selectedModel = item.Content?.ToString();
+                string selectedModel = (item.Tag as string) ?? item.Content?.ToString();
                 if (!string.IsNullOrEmpty(selectedModel) && !selectedModel.StartsWith("("))
                 {
                     if (LocalPilotSettings.Instance.ChatModel != selectedModel)
@@ -2907,6 +3251,7 @@ namespace LocalPilot.Chat
                         LocalPilot.Options.SettingsPersistence.Save(LocalPilotSettings.Instance);
                         LocalPilotLogger.Log($"[Chat] Switched Chat Model to: {selectedModel}", LogCategory.UI);
                     }
+                    OnOrchestratorLiveTelemetry(selectedModel, 0, AgentOrchestrator.GetLastTokPerSec(selectedModel));
                 }
             }
         }

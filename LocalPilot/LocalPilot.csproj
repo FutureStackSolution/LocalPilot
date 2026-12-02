@@ -31,6 +31,9 @@
 
   <ItemGroup>
     <ProjectCapability Include="CreateVsixContainer" />
+    <Compile Remove="LocalPilot.Tests\**" />
+    <EmbeddedResource Remove="LocalPilot.Tests\**" />
+    <None Remove="LocalPilot.Tests\**" />
   </ItemGroup>
 
   <!-- ── VSCT Command Table ────────────────────────────────────────────────── -->

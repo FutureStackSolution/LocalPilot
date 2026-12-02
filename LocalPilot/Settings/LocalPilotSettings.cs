@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace LocalPilot.Settings
 {
@@ -20,15 +22,84 @@ namespace LocalPilot.Settings
     }
 
     [Serializable]
+    public class ProviderEndpointProfile
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public LlmProviderType ProviderType { get; set; } = LlmProviderType.Ollama;
+        public string BaseUrl { get; set; } = "";
+        public string ApiKey { get; set; } = "";
+        public bool Enabled { get; set; } = true;
+    }
+
+    [Serializable]
     public class LocalPilotSettings
     {
         public PerformanceMode Mode { get; set; } = PerformanceMode.Standard;
 
         // ── Connection ─────────────────────────────────────────────────────────
+        public const int MaxProviderProfiles = 5;
         public LlmProviderType ProviderType { get; set; } = LlmProviderType.Ollama;
         public string OllamaBaseUrl         { get; set; } = "http://localhost:11434";
         public string OpenAiBaseUrl         { get; set; } = "https://api.openai.com/v1";
         public string OpenAiApiKey          { get; set; } = "";
+        public List<ProviderEndpointProfile> Providers { get; set; } = new List<ProviderEndpointProfile>();
+
+        /// <summary>
+        /// Returns up to 5 enabled provider profiles. Falls back to the legacy
+        /// primary ProviderType/BaseUrl fields if Providers has not been configured yet.
+        /// </summary>
+        public List<ProviderEndpointProfile> GetEffectiveProviders()
+        {
+            var result = new List<ProviderEndpointProfile>();
+            if (Providers != null && Providers.Count > 0)
+            {
+                int index = 1;
+                foreach (var p in Providers.Take(MaxProviderProfiles))
+                {
+                    if (p == null || !p.Enabled || string.IsNullOrWhiteSpace(p.BaseUrl))
+                    {
+                        index++;
+                        continue;
+                    }
+
+                    string id = string.IsNullOrWhiteSpace(p.Id) ? $"provider-{index}" : p.Id.Trim();
+                    string name = string.IsNullOrWhiteSpace(p.Name)
+                        ? (p.ProviderType == LlmProviderType.Ollama ? "Ollama" : "OpenAI")
+                        : p.Name.Trim();
+
+                    result.Add(new ProviderEndpointProfile
+                    {
+                        Id = id,
+                        Name = name,
+                        ProviderType = p.ProviderType,
+                        BaseUrl = p.BaseUrl.Trim(),
+                        ApiKey = p.ApiKey?.Trim() ?? "",
+                        Enabled = true
+                    });
+                    index++;
+                }
+            }
+
+            if (result.Count == 0)
+            {
+                string url = ProviderType == LlmProviderType.Ollama ? OllamaBaseUrl : OpenAiBaseUrl;
+                if (!string.IsNullOrWhiteSpace(url))
+                {
+                    result.Add(new ProviderEndpointProfile
+                    {
+                        Id = ProviderType == LlmProviderType.Ollama ? "ollama" : "openai",
+                        Name = ProviderType == LlmProviderType.Ollama ? "Ollama" : "OpenAI",
+                        ProviderType = ProviderType,
+                        BaseUrl = url.Trim(),
+                        ApiKey = ProviderType == LlmProviderType.OpenAiCompatible ? (OpenAiApiKey?.Trim() ?? "") : "",
+                        Enabled = true
+                    });
+                }
+            }
+
+            return result;
+        }
 
         // ── Models ─────────────────────────────────────────────────────────────
         public string CompletionModel  { get; set; } = "";
@@ -43,12 +114,19 @@ namespace LocalPilot.Settings
         /// Returns true if the configured ChatModel looks like a dedicated embedding model.
         /// Embedding models don't support /api/chat and will return HTTP 400 if used for it.
         /// </summary>
-        public bool ChatModelIsEmbeddingModel =>
-            !string.IsNullOrEmpty(ChatModel) &&
-            (ChatModel.Contains("embed", StringComparison.OrdinalIgnoreCase) ||
-             ChatModel.Contains("nomic", StringComparison.OrdinalIgnoreCase) ||
-             ChatModel.Contains("bge-",  StringComparison.OrdinalIgnoreCase) ||
-             ChatModel.Contains("e5-",   StringComparison.OrdinalIgnoreCase));
+        public bool ChatModelIsEmbeddingModel
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(ChatModel)) return false;
+                int sep = ChatModel.IndexOf("::", StringComparison.Ordinal);
+                string raw = sep >= 0 ? ChatModel.Substring(sep + 2) : ChatModel;
+                return raw.IndexOf("embed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       raw.IndexOf("nomic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       raw.IndexOf("bge-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       raw.IndexOf("e5-", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+        }
 
         // ── Inline completion behaviour ────────────────────────────────────────
         public bool   EnableInlineCompletion { get; set; } = true;

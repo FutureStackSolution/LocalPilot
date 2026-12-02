@@ -47,6 +47,20 @@ namespace LocalPilot.Chat.ViewModels
             
             // Critical for VirtualizingStackPanel to work inside a ScrollViewer
             ScrollViewer.SetCanContentScroll(activityScroller, true);
+
+            // Make ACTIVITY header a collapsible accordion toggle
+            if (activityLabel is TextBlock actTb)
+            {
+                actTb.Text = "▾ ACTIVITY";
+                actTb.Cursor = System.Windows.Input.Cursors.Hand;
+                actTb.ToolTip = "Click to collapse/expand agent steps";
+                actTb.MouseLeftButtonUp += (s, e) =>
+                {
+                    bool isCollapsed = activityScroller.Visibility == Visibility.Collapsed;
+                    activityScroller.Visibility = isCollapsed ? Visibility.Visible : Visibility.Collapsed;
+                    actTb.Text = isCollapsed ? "▾ ACTIVITY" : "▸ ACTIVITY";
+                };
+            }
             
             turnContainer.Children.Add(activityScroller);
 

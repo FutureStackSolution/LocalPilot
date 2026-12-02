@@ -42,6 +42,15 @@ namespace LocalPilot.Services
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, double> _lastModelTokPerSec
             = new System.Collections.Concurrent.ConcurrentDictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+        public static event Action<string, int, double?> OnLiveTelemetryUpdated;
+
+        public static double? GetLastTokPerSec(string model)
+        {
+            if (!string.IsNullOrEmpty(model) && _lastModelTokPerSec.TryGetValue(model, out double tps))
+                return tps;
+            return null;
+        }
         
         public Func<ToolCallRequest, Task<bool>> RequestPermissionAsync;
 
@@ -181,6 +190,61 @@ namespace LocalPilot.Services
                 
                 // 🚀 MODEL SELECTION: Use specific model for tasks (Explain, Refactor, etc) if provided
                 string contextModel = modelOverride ?? LocalPilot.Settings.LocalPilotSettings.Instance.ChatModel;
+
+                // 🤝 HARDWARE-AWARE MULTI-AGENT TEAM (/team <goal>)
+                if (taskDescription.TrimStart().StartsWith("/team", StringComparison.OrdinalIgnoreCase))
+                {
+                    string teamGoal = taskDescription.TrimStart().Substring(5).Trim();
+                    if (string.IsNullOrWhiteSpace(teamGoal))
+                    {
+                        string usage = "Usage: `/team <multi-file goal>` (e.g., `/team Add logging to OrderService and update tests`)";
+                        OnMessageFragment?.Invoke(usage);
+                        OnMessageCompleted?.Invoke(usage);
+                        OnStatusUpdate?.Invoke(AgentStatus.Completed, "Team usage shown.");
+                        return;
+                    }
+
+                    double? measuredTps = (!string.IsNullOrEmpty(contextModel) && _lastModelTokPerSec.TryGetValue(contextModel, out double tps))
+                        ? tps
+                        : (double?)null;
+
+                    var coordinator = new MultiAgentCoordinator(_ollama, _toolRegistry, _projectContext, _projectMap);
+                    await coordinator.RunTeamTaskAsync(
+                        teamGoal,
+                        solutionPath,
+                        contextModel,
+                        measuredTps,
+                        OnStatusUpdate,
+                        OnToolCallPending,
+                        OnToolCallCompleted,
+                        OnMessageFragment,
+                        OnMessageCompleted,
+                        OnTurnModificationsPending,
+                        OnPerformanceWarning,
+                        RequestPermissionAsync,
+                        ct);
+                    return;
+                }
+
+                // Inject Explorer brief / explicit context override if supplied (e.g. from MultiAgentCoordinator)
+                if (!string.IsNullOrWhiteSpace(contextOverride))
+                {
+                    messages.Add(new ChatMessage { Role = "system", Content = contextOverride });
+                }
+
+                // 📌 @MENTIONS: Deterministically resolve @file, @errors, @diff pinned in the user's prompt
+                if (!isConversational && taskDescription.Contains("@"))
+                {
+                    try
+                    {
+                        string pinned = await ChatMentionService.ResolveMentionsAsync(taskDescription, solutionPath, ct);
+                        if (!string.IsNullOrWhiteSpace(pinned))
+                        {
+                            messages.Add(new ChatMessage { Role = "system", Content = pinned });
+                        }
+                    }
+                    catch { }
+                }
 
                 // Context auto-compaction: prune if history is getting too deep
                 var originalCount = messages.Count;
@@ -325,10 +389,35 @@ namespace LocalPilot.Services
                 // Register ONLY 'edit_lines' and 'replace_text' (saving ~400 tokens of tool schemas and preventing prefill bloat).
                 bool essentialOnly = LocalPilot.Settings.LocalPilotSettings.Instance.Mode == LocalPilot.Settings.PerformanceMode.Fast;
                 var allowedTools = (isDirectFileAction && fastMode) ? new[] { "edit_lines", "replace_text" } : null;
+
+                // 🔌 STANDARDIZED MCP & EXTERNAL GRAPH: Only initialize/inject on non-direct-file tasks so Fast Mode edits stay <650 tokens
+                if (!isConversational && !isDirectFileAction && !isReadOnlyAction && !string.IsNullOrEmpty(solutionPath))
+                {
+                    try { await McpHostService.Instance.EnsureInitializedAsync(solutionPath, _toolRegistry, ct); }
+                    catch { }
+                }
+
                 var toolDefinitions = (isReadOnlyAction || isConversational) 
                     ? new List<OllamaToolDefinition>() 
                     : _toolRegistry.GetOllamaToolDefinitions(essentialOnly, allowedTools);
                 LocalPilotLogger.Log($"[Agent] Registered {toolDefinitions.Count} native tools for Ollama (ReadOnly: {isReadOnlyAction}, FastMode: {essentialOnly}, DirectFile: {isDirectFileAction})", LogCategory.Agent);
+
+                // 🌐 EXTERNAL KNOWLEDGE GRAPH (graphify-out/graph.json / Node-Link JSON): Inject compact 1-2 hop slice on multi-file queries
+                if (!isConversational && !isDirectFileAction && !string.IsNullOrEmpty(solutionPath))
+                {
+                    try
+                    {
+                        if (ExternalGraphService.Instance.TryLoadForSolution(solutionPath))
+                        {
+                            string graphSlice = ExternalGraphService.Instance.QueryNeighborhoodSummary(taskDescription);
+                            if (!string.IsNullOrEmpty(graphSlice))
+                            {
+                                messages.Add(new ChatMessage { Role = "system", Content = graphSlice });
+                            }
+                        }
+                    }
+                    catch { }
+                }
 
                 // 🚀 SURGICAL CONTEXT GATING:
                 // When modifying an active or mentioned file (or in Fast mode), DO NOT inject extraneous
@@ -693,15 +782,18 @@ namespace LocalPilot.Services
                 
                 // Record metrics
                 PerformanceTracer.Instance.RecordTurn(taskDescription, step, turnSw.ElapsedMilliseconds, estimatedTokens, contextModel);
+                double? recordedTps = null;
                 if (!string.IsNullOrEmpty(contextModel) && estimatedTokens >= 10 && turnSw.Elapsed.TotalSeconds > 2.0)
                 {
                     double tokPerSec = estimatedTokens / turnSw.Elapsed.TotalSeconds;
                     _lastModelTokPerSec[contextModel] = tokPerSec;
+                    recordedTps = tokPerSec;
                     if (tokPerSec < 5.0)
                     {
                         OnPerformanceWarning?.Invoke($"This model is offloading to disk (~{tokPerSec:F1} tok/s). Switch to a 3B–7B model for 30x speed.");
                     }
                 }
+                OnLiveTelemetryUpdated?.Invoke(contextModel, estimatedTokens, recordedTps ?? GetLastTokPerSec(contextModel));
                 OnStatusUpdate?.Invoke(AgentStatus.Thinking, $"Finished turn {step} in {turnSw.ElapsedMilliseconds}ms ({estimatedTokens} tokens)");
 
                 var cleanText = StripToolCalls(responseText);
@@ -785,7 +877,8 @@ namespace LocalPilot.Services
                                        tc.Name == "rename_symbol" || 
                                        tc.Name == "run_terminal" ||
                                        tc.Name == "write_to_file" ||
-                                       tc.Name == "replace_file_content";
+                                       tc.Name == "replace_file_content" ||
+                                       (tc.Name != null && tc.Name.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase) && !ToolRegistry.IsMcpToolReadOnly(tc.Name));
                         
                         if (isRisky) riskyTools.Add(tc);
                         else safeTools.Add(tc);
@@ -838,7 +931,8 @@ namespace LocalPilot.Services
                                        toolCall.Name == "rename_symbol" || 
                                        toolCall.Name == "run_terminal" ||
                                        toolCall.Name == "write_to_file" ||
-                                       toolCall.Name == "replace_file_content";
+                                       toolCall.Name == "replace_file_content" ||
+                                       (toolCall.Name != null && toolCall.Name.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase) && !ToolRegistry.IsMcpToolReadOnly(toolCall.Name));
                         bool requiresApproval = Settings.LocalPilotSettings.Instance?.RequireApprovalForWrites ?? true;
                         if (isRisky && requiresApproval && RequestPermissionAsync != null)
                         {

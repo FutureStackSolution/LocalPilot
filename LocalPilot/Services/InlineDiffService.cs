@@ -59,6 +59,17 @@ namespace LocalPilot.Services
             return Array.Empty<DiffHunk>();
         }
 
+        public DiffHunk FindHunkAtOrNearestLine(string filePath, int line0Based)
+        {
+            var hunks = GetHunks(filePath);
+            if (hunks.Count == 0) return null;
+
+            var exact = hunks.FirstOrDefault(h => line0Based >= h.StartLine && line0Based <= Math.Max(h.StartLine, h.EndLineExclusive));
+            if (exact != null) return exact;
+
+            return hunks.OrderBy(h => Math.Abs(h.StartLine - line0Based)).FirstOrDefault();
+        }
+
         public void ClearFile(string filePath)
         {
             if (string.IsNullOrEmpty(filePath)) return;

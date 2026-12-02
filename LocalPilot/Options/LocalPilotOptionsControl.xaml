@@ -347,6 +347,22 @@
                         </Grid>
                         <TextBlock x:Name="TxtConnectionResult" Foreground="#4EC9B0" FontSize="11" Margin="0,2,0,8" Visibility="Collapsed"/>
 
+                        <!-- Multi-Provider Profiles (Up to 5 simultaneous providers) -->
+                        <Border BorderBrush="{DynamicResource LpMenuBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,2,0,12">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,6">
+                                    <Button x:Name="BtnAddProvider" DockPanel.Dock="Right" Content="+ Add Provider" Style="{DynamicResource LpSecondaryBtn}"
+                                            Padding="8,2" Height="24" FontSize="11" Click="BtnAddProvider_Click"/>
+                                    <StackPanel>
+                                        <TextBlock Text="Multi-Provider Endpoints (Up to 5 Together)" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource LpWindowFgBrush}"/>
+                                        <TextBlock Text="Run Ollama, LM Studio, openllm.sh, and OpenAI simultaneously. Models are tagged as providerId::model."
+                                                   Style="{DynamicResource LpMutedLabel}" FontSize="10.5"/>
+                                    </StackPanel>
+                                </DockPanel>
+                                <StackPanel x:Name="PnlMultiProviders"/>
+                            </StackPanel>
+                        </Border>
+
                         <!-- Core Models -->
                         <TextBlock Text="🤖  Core Models" Style="{DynamicResource LpSectionHeader}"/>
                         <Grid>

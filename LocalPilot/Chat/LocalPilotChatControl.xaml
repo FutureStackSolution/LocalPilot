@@ -708,12 +708,28 @@
                                FontSize="13" FontWeight="SemiBold"
                                Foreground="{DynamicResource LpWindowFgBrush}"
                                Margin="8,0,0,0" VerticalAlignment="Center"/>
-
+                    <Border x:Name="CapabilityPill" Visibility="Collapsed"
+                            Background="{DynamicResource LpBannerBgBrush}"
+                            BorderBrush="{DynamicResource LpMenuBorderBrush}"
+                            BorderThickness="1" CornerRadius="10"
+                            Padding="7,2" Margin="8,0,0,0" VerticalAlignment="Center"
+                            ToolTip="Active external context providers (mcp.json / graph.json)">
+                        <TextBlock x:Name="TxtCapabilityPill" Text="MCP · Graph"
+                                   FontSize="9.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource LpAccentBrush}"/>
+                    </Border>
                 </StackPanel>
 
                 <!-- Right: icon buttons -->
-                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnArchitectureGraph"
+                            Style="{StaticResource IconButtonStyle}"
+                            ToolTip="Open Architecture &amp; Dependency Graph"
+                            Margin="0,0,4,0"
+                            Click="BtnArchitectureGraph_Click">
+                        <TextBlock Text="&#xE9D2;" FontFamily="Segoe MDL2 Assets" FontSize="13"
+                                   Foreground="{DynamicResource LpMutedFgBrush}"/>
+                    </Button>
                     <Button x:Name="BtnClear"
                             Style="{StaticResource IconButtonStyle}"
                             ToolTip="Clear conversation"
@@ -787,8 +803,8 @@
                                HorizontalAlignment="Center"
                                TextAlignment="Center"/>
 
-                    <TextBlock Text="Local, private AI coding assistant"
-                               FontSize="11.5"
+                    <TextBlock Text="Local-first AI · Ctrl+. Lightbulb · @mentions · /team"
+                               FontSize="11"
                                Foreground="{DynamicResource LpMutedFgBrush}"
                                HorizontalAlignment="Center"
                                TextAlignment="Center"
@@ -869,6 +885,7 @@
                         <Button Style="{StaticResource HeroCardButtonStyle}"
                                 Tag="review"
                                 Click="HeroCard_Click"
+                                Margin="0,0,0,8"
                                 ToolTip="Review code for bugs and security vulnerabilities">
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -882,6 +899,28 @@
                                     <TextBlock Text="Review code" FontWeight="SemiBold" FontSize="12"
                                                Foreground="{DynamicResource LpWindowFgBrush}"/>
                                     <TextBlock Text="Find potential bugs, security issues &amp; code smells"
+                                               FontSize="10.5" Foreground="{DynamicResource LpMutedFgBrush}" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+
+                        <!-- Multi-Agent Team -->
+                        <Button Style="{StaticResource HeroCardButtonStyle}"
+                                Tag="team_prompt"
+                                Click="HeroCard_Click"
+                                ToolTip="Start a hardware-aware multi-agent /team task">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="&#xE716;" FontFamily="Segoe MDL2 Assets" FontSize="14"
+                                           Foreground="{DynamicResource LpAccentBrush}"
+                                           VerticalAlignment="Center" Margin="2,0,12,0"/>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="Team multi-agent (/team)" FontWeight="SemiBold" FontSize="12"
+                                               Foreground="{DynamicResource LpWindowFgBrush}"/>
+                                    <TextBlock Text="Explorer → Coder → Verifier with @errors &amp; @diff"
                                                FontSize="10.5" Foreground="{DynamicResource LpMutedFgBrush}" Margin="0,2,0,0"/>
                                 </StackPanel>
                             </Grid>
@@ -1120,16 +1159,84 @@
                     </StackPanel>
                 </Border>
 
+                <!-- 🔎 @ Mention & / Slash-Command Autocomplete Popup -->
+                <Popup x:Name="AutocompletePopup"
+                       PlacementTarget="{Binding ElementName=InputHudBorder}"
+                       Placement="Top"
+                       VerticalOffset="-6"
+                       StaysOpen="False"
+                       AllowsTransparency="True">
+                    <Border Background="{DynamicResource LpMenuBgBrush}"
+                            BorderBrush="{DynamicResource LpMenuBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="4"
+                            MinWidth="300"
+                            MaxWidth="440"
+                            MaxHeight="220">
+                        <ListBox x:Name="LstAutocomplete"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 PreviewMouseLeftButtonUp="LstAutocomplete_PreviewMouseLeftButtonUp">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Padding" Value="8,6"/>
+                                    <Setter Property="Margin" Value="0,1"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource LpWindowFgBrush}"/>
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Cursor" Value="Hand"/>
+                                    <Style.Triggers>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter Property="Background" Value="{DynamicResource LpAccentBrush}"/>
+                                            <Setter Property="Foreground" Value="White"/>
+                                        </Trigger>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter Property="Background" Value="{DynamicResource LpHoverBgBrush}"/>
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Icon}" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                                                   VerticalAlignment="Center" Margin="0,0,8,0" Opacity="0.85"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Label}" FontWeight="SemiBold" FontSize="12"
+                                                   VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding Subtitle}" FontSize="11" Opacity="0.7"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Border>
+                </Popup>
+
                 <!-- 🚀 Floating Pill HUD -->
                 <Border x:Name="InputHudBorder" Style="{StaticResource InputHudBorderStyle}">
                     <Grid>
-                        <TextBox x:Name="TxtInput" Style="{StaticResource ChatInputStyle}" MinHeight="66" MaxHeight="200" 
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- 📌 Pinned @Mention Context Chips -->
+                        <WrapPanel x:Name="ContextChipsPanel" Grid.Row="0" Visibility="Collapsed"
+                                   Margin="12,8,12,0"/>
+
+                        <TextBox x:Name="TxtInput" Grid.Row="1" Style="{StaticResource ChatInputStyle}" MinHeight="66" MaxHeight="200" 
                                  Padding="16,12,72,12" AcceptsReturn="True" TextWrapping="Wrap" PreviewKeyDown="TxtInput_PreviewKeyDown"
                                  FontSize="13.5"
                                  IsEnabled="{Binding IsInputEnabled}"
                                  Opacity="{Binding InputOpacity}"/>
                         
-                        <StackPanel Panel.ZIndex="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,8,8" IsHitTestVisible="True">
+                        <StackPanel Grid.Row="1" Panel.ZIndex="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,8,8" IsHitTestVisible="True">
                             <Button x:Name="BtnQuickActions" Style="{StaticResource IconButtonStyle}" Click="BtnQuickActions_Click" Margin="0,0,4,0" Width="26" Height="26" ToolTip="Quick Actions (/)">
                                 <TextBlock Text="&#xE945;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="{DynamicResource LpMutedFgBrush}"/>
                                 <Button.ContextMenu>
@@ -1185,8 +1292,9 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="Enter" FontWeight="SemiBold" FontSize="10" Foreground="{DynamicResource LpMutedFgBrush}" VerticalAlignment="Center"/>
                         <TextBlock Text=" to send · " FontSize="10" Foreground="{DynamicResource LpMutedFgBrush}" VerticalAlignment="Center"/>
-                        <TextBlock Text="Shift+Enter" FontWeight="SemiBold" FontSize="10" Foreground="{DynamicResource LpMutedFgBrush}" VerticalAlignment="Center"/>
-                        <TextBlock Text=" for newline" FontSize="10" Foreground="{DynamicResource LpMutedFgBrush}" VerticalAlignment="Center"/>
+                        <TextBlock Text="Alt+I" FontWeight="SemiBold" FontSize="10" Foreground="{DynamicResource LpMutedFgBrush}" VerticalAlignment="Center"/>
+                        <TextBlock Text=" inline edit" FontSize="10" Foreground="{DynamicResource LpMutedFgBrush}" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtLiveHud" Text="" FontSize="10" Foreground="{DynamicResource LpAccentBrush}" VerticalAlignment="Center" Margin="10,0,0,0" ToolTip="Live Hardware, Context &amp; Speed HUD"/>
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -1195,10 +1303,10 @@
                         <TextBlock Text="Model:" Foreground="{DynamicResource LpMutedFgBrush}" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
                         <ComboBox x:Name="CmbChatModelSelector" 
                                   Style="{StaticResource ThemedComboBoxStyle}"
-                                  MinWidth="120" MaxWidth="190" Height="24" FontSize="11" 
+                                  MinWidth="130" MaxWidth="260" Height="24" FontSize="11" 
                                   SelectionChanged="CmbChatModelSelector_SelectionChanged" 
                                   Focusable="false"
-                                  ToolTip="Active Chat Model"/>
+                                  ToolTip="Active Chat Model (tagged with hardware fit)"/>
                     </StackPanel>
                 </Grid>
             </StackPanel>
